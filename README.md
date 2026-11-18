@@ -37,7 +37,7 @@ A full run takes about 20 seconds.
 
 ### Notes
 
-- The first cell runs `!pip install ...`. In a uv-created environment there is no `pip`, so it prints `pip: command not found`. That is harmless as long as you've installed `requirements.txt`.
+- The notebook does not install anything itself. Make sure `requirements.txt` is installed in the environment the kernel uses.
 - Paths are relative to the directory Jupyter starts the kernel in, which is normally the notebook's own folder.
 
 ## Outputs
