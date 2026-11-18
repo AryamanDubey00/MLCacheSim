@@ -1,0 +1,12 @@
+# Generated memory traces (re-create by running the notebook)
+traces/
+output/
+*.bin
+
+# Python / Jupyter
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
