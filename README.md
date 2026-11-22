@@ -49,4 +49,4 @@ Running the notebook writes two sets of traces (both git-ignored):
 | `traces/` | Traces from the experiment sections (loop orders, layouts, precisions, tiling), plus small test/validation files |
 | `output/traces/` | Final exported trace set for the Stage 2 simulator, named `gemm_<size>_<order>_<layout>_<precision>.bin` / `gemm_<size>_tiled_tile<T>.bin` |
 
-Each trace record is 16 bytes, little-endian. To regenerate, just re-run the notebook.
+Each trace record is 16 bytes, little-endian, laid out to match the C++ `TraceEntry` struct: `address` (u64), `op` (u8: 0 = read, 1 = write), `core_id` (u8), `size` (u16), `tensor_tag` (u32: 1 = A, 2 = B, 3 = C). In Python `struct` terms that's `"<QBBHI"`. To regenerate, just re-run the notebook.
