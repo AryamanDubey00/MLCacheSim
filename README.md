@@ -28,12 +28,14 @@ make setup
 make pipeline
 ```
 
-This takes about 30 seconds and:
+This takes well under a minute and:
 
 1. Runs the notebook to generate traces in `output/traces/` (replacing any old ones).
 2. Builds the simulator and runs its unit tests.
 3. Simulates every trace at cache sizes of 2 KB, 8 KB and 32 KB.
 4. Writes all results to **`output/results.csv`**, one row per trace × cache size.
+
+The notebook itself isn't modified; the executed copy, with all outputs, is saved as `output/Systems_project_Section_1.executed.ipynb`.
 
 Options (pass to the script directly):
 
@@ -51,7 +53,7 @@ Note: at the notebook's default 32×32 matrix size, all three matrices (12 KB of
 |---|---|
 | `make setup` | Create `.venv` and install Python dependencies (one time) |
 | `make pipeline` | Full end-to-end run: traces → simulator → `output/results.csv` |
-| `make traces` | Run only the notebook (Stage 1) |
+| `make traces` | Run only the notebook (Stage 1); executed copy saved to `output/` |
 | `make` | Build the simulator to `build/cache_sim` |
 | `make test` | Build and run the C++ unit tests |
 | `make clean` | Delete `build/` |
@@ -60,7 +62,7 @@ Note: at the notebook's default 32×32 matrix size, all three matrices (12 KB of
 
 ### Notebook (Stage 1)
 
-To run it interactively, open `Systems_project_Section_1.ipynb` in VS Code or JupyterLab and select `.venv` as the kernel. Run all cells from the top, since later cells depend on earlier ones. A full run takes about 20 seconds. The notebook doesn't install packages itself; that's what `make setup` is for.
+To run it interactively, open `Systems_project_Section_1.ipynb` in VS Code or JupyterLab and select `.venv` as the kernel. Run all cells from the top, since later cells depend on earlier ones. A full run takes a few seconds. The notebook doesn't install packages itself; that's what `make setup` is for.
 
 It writes two sets of traces:
 

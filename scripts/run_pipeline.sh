@@ -28,7 +28,9 @@ if [[ "${1:-}" != "--skip-notebook" ]]; then
     rm -f "$TRACE_DIR"/*.bin
     # Hide the kernel's harmless "running over TCP" warning; a notebook error still
     # fails the pipeline (pipefail keeps nbconvert's exit status).
-    "$PYTHON" -m jupyter nbconvert --to notebook --execute --inplace \
+    # The executed copy (with outputs) goes to output/ so the tracked notebook stays clean.
+    "$PYTHON" -m jupyter nbconvert --to notebook --execute \
+        --output-dir output --output Systems_project_Section_1.executed.ipynb \
         Systems_project_Section_1.ipynb 2>&1 | { grep -v "WARNING" || true; }
 fi
 
