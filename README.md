@@ -37,7 +37,7 @@ This takes well under a minute and:
 
 The notebook itself isn't modified; the executed copy, with all outputs, is saved as `output/Systems_project_Section_1.executed.ipynb`.
 
-Options (pass to the script directly):
+Options (the environment variables also work with `make pipeline`):
 
 ```sh
 ./scripts/run_pipeline.sh --skip-notebook                      # reuse existing traces
@@ -65,7 +65,7 @@ Why such small caches? The notebook's default matrices are 32×32, so all three 
 
 To run it interactively, open `Systems_project_Section_1.ipynb` in VS Code or JupyterLab and select `.venv` as the kernel. Run all cells from the top, since later cells depend on earlier ones. A full run takes a few seconds. The notebook doesn't install packages itself; that's what `make setup` is for.
 
-Before committing changes to the notebook, clear its outputs (in VS Code: "Clear All Outputs"; or `.venv/bin/python -m jupyter nbconvert --clear-output --inplace Systems_project_Section_1.ipynb`). Saved outputs include local file paths and make diffs noisy. To see a run's outputs, look at `output/Systems_project_Section_1.executed.ipynb`, which the pipeline writes.
+Before committing changes to the notebook, clear its outputs (in VS Code: "Clear All Outputs"; or `.venv/bin/python -m nbconvert --clear-output --inplace Systems_project_Section_1.ipynb`). Saved outputs include local file paths and make diffs noisy. To see a run's outputs, look at `output/Systems_project_Section_1.executed.ipynb`, which the pipeline writes.
 
 It writes two sets of traces:
 

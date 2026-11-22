@@ -17,7 +17,8 @@ Usage: scripts/run_pipeline.sh [--skip-notebook | --traces-only] [--help]
 Environment:
   CACHE_SIZES  Space-separated cache sizes in bytes (default: "512 1024 2048 4096")
   SIM_ARGS     Extra simulator options, e.g. "--assoc 4 --policy fifo --flush"
-  PYTHON       Python interpreter to run the notebook (default: .venv/bin/python)
+
+The notebook always runs with .venv/bin/python (create it with 'make setup').
 EOF
 }
 
@@ -40,14 +41,14 @@ cd "$(dirname "$0")/.."
 
 TRACE_DIR="output/traces"
 RESULTS="output/results.csv"
-PYTHON="${PYTHON:-.venv/bin/python}"
+VENV_PYTHON=".venv/bin/python"
 CACHE_SIZES="${CACHE_SIZES:-512 1024 2048 4096}"
 SIM_ARGS="${SIM_ARGS:-}"
 
 if (( run_notebook )); then
     echo "==> Stage 1: generating traces (running notebook)"
-    if [[ ! -x "$PYTHON" ]]; then
-        echo "Error: $PYTHON not found. Run 'make setup' first (see README)." >&2
+    if [[ ! -x "$VENV_PYTHON" ]]; then
+        echo "Error: $VENV_PYTHON not found. Run 'make setup' first (see README)." >&2
         exit 1
     fi
     # Clear old traces so stale files from a previous configuration aren't simulated.
@@ -55,34 +56,43 @@ if (( run_notebook )); then
     # The executed copy (with outputs) goes to output/ so the tracked notebook stays clean.
     # Only the kernel's harmless "running over TCP without encryption" warning is hidden;
     # a notebook error still fails the pipeline (pipefail keeps nbconvert's exit status).
-    "$PYTHON" -m jupyter nbconvert --to notebook --execute \
+    # Call nbconvert as a module so it can't resolve to another environment's jupyter on PATH.
+    "$VENV_PYTHON" -m nbconvert --to notebook --execute \
         --output-dir output --output Systems_project_Section_1.executed.ipynb \
         Systems_project_Section_1.ipynb 2>&1 \
         | { grep -v "running over TCP without encryption" || true; }
-    (( run_sim )) || { echo "==> Done: traces written to $TRACE_DIR"; exit 0; }
 fi
 
 shopt -s nullglob
 traces=("$TRACE_DIR"/*.bin)
 if (( ${#traces[@]} == 0 )); then
-    echo "Error: no traces found in $TRACE_DIR. Run without --skip-notebook." >&2
+    if (( run_notebook )); then
+        echo "Error: the notebook ran but wrote no traces to $TRACE_DIR." >&2
+    else
+        echo "Error: no traces found in $TRACE_DIR. Run without --skip-notebook." >&2
+    fi
     exit 1
 fi
+(( run_sim )) || { echo "==> Done: ${#traces[@]} traces written to $TRACE_DIR"; exit 0; }
 
 echo "==> Stage 2: building and testing the cache simulator"
 make --no-print-directory all test
 
 echo "==> Simulating ${#traces[@]} traces x cache sizes [$CACHE_SIZES]"
+# Write to a temp file and only replace results.csv if every run succeeds.
+tmp="$RESULTS.tmp"
+trap 'rm -f "$tmp"' EXIT
 header=1
-: > "$RESULTS"
+: > "$tmp"
 for size in $CACHE_SIZES; do
     for trace in "${traces[@]}"; do
         flags=(--trace "$trace" --size "$size" --csv)
         (( header )) || flags+=(--no-header)
         # shellcheck disable=SC2086
-        build/cache_sim "${flags[@]}" $SIM_ARGS >> "$RESULTS"
+        build/cache_sim "${flags[@]}" $SIM_ARGS >> "$tmp"
         header=0
     done
 done
 
+mv "$tmp" "$RESULTS"
 echo "==> Done: $(( $(wc -l < "$RESULTS") - 1 )) result rows written to $RESULTS"
