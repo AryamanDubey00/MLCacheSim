@@ -28,9 +28,7 @@ test: $(TEST)
 
 # Stage 1: run the notebook to (re)generate output/traces/*.bin
 traces:
-	.venv/bin/python -m jupyter nbconvert --to notebook --execute \
-		--output-dir output --output Systems_project_Section_1.executed.ipynb \
-		Systems_project_Section_1.ipynb
+	./scripts/run_pipeline.sh --traces-only
 
 # Full pipeline: traces -> simulator -> output/results.csv
 pipeline:

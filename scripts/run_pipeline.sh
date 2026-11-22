@@ -4,34 +4,62 @@
 #   2. Build and unit-test the Stage 2 cache simulator
 #   3. Run every trace through the simulator for each cache size
 #   4. Collect all results into output/results.csv
-#
-# Usage: scripts/run_pipeline.sh [--skip-notebook]
-# Env:   CACHE_SIZES  space-separated cache sizes in bytes (default: "2048 8192 32768")
-#        SIM_ARGS     extra simulator options, e.g. "--assoc 4 --policy fifo --flush"
 set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/run_pipeline.sh [--skip-notebook | --traces-only] [--help]
+
+  --skip-notebook   Reuse existing traces in output/traces/ (skip step 1)
+  --traces-only     Only run the notebook to regenerate traces (step 1)
+  --help            Show this message
+
+Environment:
+  CACHE_SIZES  Space-separated cache sizes in bytes (default: "512 1024 2048 4096")
+  SIM_ARGS     Extra simulator options, e.g. "--assoc 4 --policy fifo --flush"
+  PYTHON       Python interpreter to run the notebook (default: .venv/bin/python)
+EOF
+}
+
+run_notebook=1
+run_sim=1
+for arg in "$@"; do
+    case "$arg" in
+        --skip-notebook) run_notebook=0 ;;
+        --traces-only)   run_sim=0 ;;
+        -h|--help)       usage; exit 0 ;;
+        *) echo "Error: unknown option '$arg'" >&2; usage >&2; exit 2 ;;
+    esac
+done
+if (( !run_notebook && !run_sim )); then
+    echo "Error: --skip-notebook and --traces-only together leave nothing to do." >&2
+    exit 2
+fi
 
 cd "$(dirname "$0")/.."
 
 TRACE_DIR="output/traces"
 RESULTS="output/results.csv"
 PYTHON="${PYTHON:-.venv/bin/python}"
-CACHE_SIZES="${CACHE_SIZES:-2048 8192 32768}"
+CACHE_SIZES="${CACHE_SIZES:-512 1024 2048 4096}"
 SIM_ARGS="${SIM_ARGS:-}"
 
-if [[ "${1:-}" != "--skip-notebook" ]]; then
+if (( run_notebook )); then
     echo "==> Stage 1: generating traces (running notebook)"
     if [[ ! -x "$PYTHON" ]]; then
-        echo "Error: $PYTHON not found. Set up the environment first (see README)." >&2
+        echo "Error: $PYTHON not found. Run 'make setup' first (see README)." >&2
         exit 1
     fi
     # Clear old traces so stale files from a previous configuration aren't simulated.
     rm -f "$TRACE_DIR"/*.bin
-    # Hide the kernel's harmless "running over TCP" warning; a notebook error still
-    # fails the pipeline (pipefail keeps nbconvert's exit status).
     # The executed copy (with outputs) goes to output/ so the tracked notebook stays clean.
+    # Only the kernel's harmless "running over TCP without encryption" warning is hidden;
+    # a notebook error still fails the pipeline (pipefail keeps nbconvert's exit status).
     "$PYTHON" -m jupyter nbconvert --to notebook --execute \
         --output-dir output --output Systems_project_Section_1.executed.ipynb \
-        Systems_project_Section_1.ipynb 2>&1 | { grep -v "WARNING" || true; }
+        Systems_project_Section_1.ipynb 2>&1 \
+        | { grep -v "running over TCP without encryption" || true; }
+    (( run_sim )) || { echo "==> Done: traces written to $TRACE_DIR"; exit 0; }
 fi
 
 shopt -s nullglob

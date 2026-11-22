@@ -32,7 +32,7 @@ This takes well under a minute and:
 
 1. Runs the notebook to generate traces in `output/traces/` (replacing any old ones).
 2. Builds the simulator and runs its unit tests.
-3. Simulates every trace at cache sizes of 2 KB, 8 KB and 32 KB.
+3. Simulates every trace at cache sizes of 512 B, 1 KB, 2 KB and 4 KB.
 4. Writes all results to **`output/results.csv`**, one row per trace × cache size.
 
 The notebook itself isn't modified; the executed copy, with all outputs, is saved as `output/Systems_project_Section_1.executed.ipynb`.
@@ -42,10 +42,11 @@ Options (pass to the script directly):
 ```sh
 ./scripts/run_pipeline.sh --skip-notebook                      # reuse existing traces
 CACHE_SIZES="1024 4096" ./scripts/run_pipeline.sh              # cache sizes in bytes
+./scripts/run_pipeline.sh --help                             # all options
 SIM_ARGS="--assoc 4 --policy fifo --flush" ./scripts/run_pipeline.sh
 ```
 
-Note: at the notebook's default 32×32 matrix size, all three matrices (12 KB of fp32) fit in a 32 KB cache, so the 32 KB rows show only compulsory misses. Use the smaller cache sizes, or enable larger sizes in the notebook's `EXPORT_MATRIX_SIZES`, to see differences between loop orders, layouts and tiling.
+Why such small caches? The notebook's default matrices are 32×32, so all three together are only 12 KB of fp32. At 8 KB and above, almost every trace shows only compulsory misses, so the default sizes stay at or below 4 KB. With the default 8-way associativity, 512 B is the smallest valid size. To model realistic cache sizes, add larger sizes to the notebook's `EXPORT_MATRIX_SIZES`. 64 or 128 is practical. 512 exceeds the notebook's 1 GB trace limit and would take hours to generate in Python.
 
 ## All commands
 
@@ -63,6 +64,8 @@ Note: at the notebook's default 32×32 matrix size, all three matrices (12 KB of
 ### Notebook (Stage 1)
 
 To run it interactively, open `Systems_project_Section_1.ipynb` in VS Code or JupyterLab and select `.venv` as the kernel. Run all cells from the top, since later cells depend on earlier ones. A full run takes a few seconds. The notebook doesn't install packages itself; that's what `make setup` is for.
+
+Before committing changes to the notebook, clear its outputs (in VS Code: "Clear All Outputs"; or `.venv/bin/python -m jupyter nbconvert --clear-output --inplace Systems_project_Section_1.ipynb`). Saved outputs include local file paths and make diffs noisy. To see a run's outputs, look at `output/Systems_project_Section_1.executed.ipynb`, which the pipeline writes.
 
 It writes two sets of traces:
 
