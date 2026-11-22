@@ -1,95 +1,97 @@
 # CS532_final
 
-Memory behavior of ML kernels.
+Memory behavior of ML kernels: how GEMM loop order, data layout, precision and tiling affect cache behavior.
 
-- **Stage 1** (`Systems_project_Section_1.ipynb`) implements GEMM variants in Python and generates binary memory-access traces in `output/traces/`.
-- **Stage 2** (`src/`) is a C++ cache simulator that reads one trace file and reports hits, misses, 3C miss breakdown and DRAM traffic.
+- **Stage 1** (`Systems_project_Section_1.ipynb`): Python notebook that implements GEMM variants and writes binary memory-access traces to `output/traces/`.
+- **Stage 2** (`src/`): C++ cache simulator that reads a trace and reports hits, misses, a 3C miss breakdown (compulsory / conflict / capacity) and DRAM traffic.
 
-## Quick start: full pipeline
+## Prerequisites
 
-After setting up the Python environment (below), run everything end to end:
+macOS or Linux, with:
+
+- **A C++17 compiler and `make`.** On macOS, run `xcode-select --install`. On Debian/Ubuntu, run `sudo apt install build-essential`.
+- **Python 3.11 or newer**, or [uv](https://docs.astral.sh/uv/) (recommended). uv downloads Python 3.11 for you. On macOS, the built-in `python3` is usually 3.9, which is too old.
+
+## Setup (one time)
 
 ```sh
-make pipeline        # or: ./scripts/run_pipeline.sh
+git clone https://github.com/lmilekic/CS532_final.git
+cd CS532_final
+make setup
 ```
 
-This runs the notebook to generate traces, builds the simulator and runs its unit tests, then simulates every trace at several cache sizes and writes all results to `output/results.csv`. It takes a few seconds.
+`make setup` creates a `.venv/` virtual environment and installs `requirements.txt`. It uses uv if installed; otherwise it looks for Python 3.11+ on your PATH. To choose an interpreter explicitly, run `PYTHON=python3.12 make setup`.
 
-Options:
+## Run the full pipeline
 
 ```sh
-./scripts/run_pipeline.sh --skip-notebook                    # reuse existing traces
-CACHE_SIZES="1024 4096" ./scripts/run_pipeline.sh            # choose cache sizes (bytes)
+make pipeline
+```
+
+This takes about 30 seconds and:
+
+1. Runs the notebook to generate traces in `output/traces/` (replacing any old ones).
+2. Builds the simulator and runs its unit tests.
+3. Simulates every trace at cache sizes of 2 KB, 8 KB and 32 KB.
+4. Writes all results to **`output/results.csv`**, one row per trace × cache size.
+
+Options (pass to the script directly):
+
+```sh
+./scripts/run_pipeline.sh --skip-notebook                      # reuse existing traces
+CACHE_SIZES="1024 4096" ./scripts/run_pipeline.sh              # cache sizes in bytes
 SIM_ARGS="--assoc 4 --policy fifo --flush" ./scripts/run_pipeline.sh
 ```
 
-Requires a C++17 compiler and `make` (on macOS: `xcode-select --install`).
+Note: at the notebook's default 32×32 matrix size, all three matrices (12 KB of fp32) fit in a 32 KB cache, so the 32 KB rows show only compulsory misses. Use the smaller cache sizes, or enable larger sizes in the notebook's `EXPORT_MATRIX_SIZES`, to see differences between loop orders, layouts and tiling.
 
-## Running the notebook
+## All commands
 
-Requires Python 3.11+.
+| Command | What it does |
+|---|---|
+| `make setup` | Create `.venv` and install Python dependencies (one time) |
+| `make pipeline` | Full end-to-end run: traces → simulator → `output/results.csv` |
+| `make traces` | Run only the notebook (Stage 1) |
+| `make` | Build the simulator to `build/cache_sim` |
+| `make test` | Build and run the C++ unit tests |
+| `make clean` | Delete `build/` |
 
-### 1. Set up an environment
+## Working with the pieces individually
 
-With [uv](https://docs.astral.sh/uv/):
+### Notebook (Stage 1)
 
-```sh
-uv venv
-uv pip install -r requirements.txt
-```
+To run it interactively, open `Systems_project_Section_1.ipynb` in VS Code or JupyterLab and select `.venv` as the kernel. Run all cells from the top, since later cells depend on earlier ones. A full run takes about 20 seconds. The notebook doesn't install packages itself; that's what `make setup` is for.
 
-Or with plain `venv` + pip:
-
-```sh
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 2. Run it
-
-**Interactively:** open the notebook in VS Code (or JupyterLab) and select the `.venv` Python as the kernel. Run all cells from the top. Later cells depend on functions defined earlier.
-
-**From the command line** (runs every cell and saves the outputs back into the notebook):
-
-```sh
-.venv/bin/python -m jupyter nbconvert --to notebook --execute --inplace Systems_project_Section_1.ipynb
-```
-
-A full run takes about 20 seconds.
-
-### Notes
-
-- The notebook does not install anything itself. Make sure `requirements.txt` is installed in the environment the kernel uses.
-- Paths are relative to the directory Jupyter starts the kernel in, which is normally the notebook's own folder.
-
-## Outputs
-
-Running the notebook writes two sets of traces (both git-ignored):
+It writes two sets of traces:
 
 | Directory | Contents |
 |---|---|
-| `traces/` | Traces from the experiment sections (loop orders, layouts, precisions, tiling), plus small test/validation files |
-| `output/traces/` | Final exported trace set for the Stage 2 simulator, named `gemm_<size>_<order>_<layout>_<precision>.bin` / `gemm_<size>_tiled_tile<T>.bin` |
+| `output/traces/` | The final exported trace set used by the pipeline, named `gemm_<size>_<order>_<layout>_<precision>.bin` and `gemm_<size>_tiled_tile<T>.bin` |
+| `traces/` | Intermediate traces from the notebook's experiment sections, plus small test/validation files |
 
-The pipeline also writes `output/results.csv` (one row per trace × cache size).
+Everything in `output/`, `traces/` and `build/` is generated and git-ignored.
 
-Each trace record is 16 bytes, little-endian, laid out to match the C++ `TraceEntry` struct: `address` (u64), `op` (u8: 0 = read, 1 = write), `core_id` (u8), `size` (u16), `tensor_tag` (u32: 1 = A, 2 = B, 3 = C). In Python `struct` terms that's `"<QBBHI"`. To regenerate, just re-run the notebook.
+### Simulator (Stage 2)
 
-## Cache simulator (Stage 2)
-
-Build and test:
-
-```sh
-make          # builds build/cache_sim
-make test     # builds and runs the unit tests
-```
-
-Run on a single trace (the path is passed in; there is no fixed input directory):
+The simulator reads one trace file per run, given with `--trace`; there's no fixed input directory.
 
 ```sh
 build/cache_sim --trace output/traces/gemm_32_ijk_row_major_fp32.bin --size 2048
-build/cache_sim --help    # all options: --line, --assoc, --policy lru|fifo|random, --flush, --json, --csv, --dump N
+build/cache_sim --help
 ```
 
-Note: with the default 32×32 matrices, all three matrices (12 KB of fp32) fit in the default 32 KB cache, so every trace shows only compulsory misses at that size. Use smaller caches (as the pipeline does) or larger matrices to see differences between loop orders, layouts and tiling.
+Options: `--size`, `--line`, `--assoc` (cache geometry, in bytes and ways), `--policy lru|fifo|random`, `--flush` (count dirty lines written back at the end), `--json` / `--csv` / `--no-header` (output format), and `--dump N` (print the first N decoded records, useful for checking a trace).
+
+### Trace format
+
+Each record is 16 bytes, little-endian, matching the C++ `TraceEntry` struct in `src/cache.h`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `address` | u64 | Byte address |
+| `op` | u8 | 0 = read, 1 = write |
+| `core_id` | u8 | Core identifier (always 0 for now) |
+| `size` | u16 | Access size in bytes |
+| `tensor_tag` | u32 | 1 = A, 2 = B, 3 = C |
+
+In Python `struct` terms this is `"<QBBHI"`. If you change it, update both the notebook (`RECORD_FORMAT`) and `TraceEntry`.

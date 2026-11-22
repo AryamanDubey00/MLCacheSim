@@ -5,7 +5,7 @@ BUILD    := build
 SIM  := $(BUILD)/cache_sim
 TEST := $(BUILD)/test_cache
 
-.PHONY: all test traces pipeline clean
+.PHONY: all setup test traces pipeline clean
 
 all: $(SIM)
 
@@ -17,6 +17,10 @@ $(TEST): tests/test_cache.cpp src/cache.h | $(BUILD)
 
 $(BUILD):
 	mkdir -p $@
+
+# One-time: create .venv (Python 3.11+) and install requirements.txt
+setup:
+	./scripts/setup.sh
 
 # Run the C++ unit tests
 test: $(TEST)

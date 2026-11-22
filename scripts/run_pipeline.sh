@@ -24,8 +24,12 @@ if [[ "${1:-}" != "--skip-notebook" ]]; then
         echo "Error: $PYTHON not found. Set up the environment first (see README)." >&2
         exit 1
     fi
+    # Clear old traces so stale files from a previous configuration aren't simulated.
+    rm -f "$TRACE_DIR"/*.bin
+    # Hide the kernel's harmless "running over TCP" warning; a notebook error still
+    # fails the pipeline (pipefail keeps nbconvert's exit status).
     "$PYTHON" -m jupyter nbconvert --to notebook --execute --inplace \
-        Systems_project_Section_1.ipynb 2>&1 | grep -v "WARNING" || true
+        Systems_project_Section_1.ipynb 2>&1 | { grep -v "WARNING" || true; }
 fi
 
 shopt -s nullglob
