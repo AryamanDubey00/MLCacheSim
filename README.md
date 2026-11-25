@@ -2,7 +2,7 @@
 
 Memory behavior of ML kernels: how GEMM loop order, data layout, precision and tiling affect cache behavior.
 
-- **Stage 1** (`Systems_project_Section_1.ipynb`): Python notebook that implements GEMM variants and writes binary memory-access traces to `output/traces/`.
+- **Stage 1** (`trace_gen.py`): generates binary memory-access traces for GEMM variants into `output/traces/`. `Systems_project_Section_1.ipynb` is the exploration notebook behind it; it imports `trace_gen.py` and adds correctness checks, visualizations and experiments.
 - **Stage 2** (`src/`): C++ cache simulator that reads a trace and reports hits, misses, a 3C miss breakdown (compulsory / conflict / capacity) and DRAM traffic.
 
 ## Prerequisites
@@ -30,23 +30,22 @@ make pipeline
 
 This takes well under a minute and:
 
-1. Runs the notebook to generate traces in `output/traces/` (replacing any old ones).
+1. Runs `trace_gen.py` to generate traces in `output/traces/` (replacing any old ones).
 2. Builds the simulator and runs its unit tests.
 3. Simulates every trace at cache sizes of 512 B, 1 KB, 2 KB and 4 KB.
 4. Writes all results to **`output/results.csv`**, one row per trace × cache size.
 
-The notebook itself isn't modified; the executed copy, with all outputs, is saved as `output/Systems_project_Section_1.executed.ipynb`.
-
 Options (the environment variables also work with `make pipeline`):
 
 ```sh
-./scripts/run_pipeline.sh --skip-notebook                      # reuse existing traces
+./scripts/run_pipeline.sh --skip-traces                        # reuse existing traces
+TRACE_ARGS="--sizes 32 64" ./scripts/run_pipeline.sh          # matrix sizes to generate
 CACHE_SIZES="1024 4096" ./scripts/run_pipeline.sh              # cache sizes in bytes
 ./scripts/run_pipeline.sh --help                             # all options
 SIM_ARGS="--assoc 4 --policy fifo --flush" ./scripts/run_pipeline.sh
 ```
 
-Why such small caches? The notebook's default matrices are 32×32, so all three together are only 12 KB of fp32. At 8 KB and above, almost every trace shows only compulsory misses, so the default sizes stay at or below 4 KB. With the default 8-way associativity, 512 B is the smallest valid size. To model realistic cache sizes, add larger sizes to the notebook's `EXPORT_MATRIX_SIZES`. 64 or 128 is practical. 512 exceeds the notebook's 1 GB trace limit and would take hours to generate in Python.
+Why such small caches? The default matrices are 32×32, so all three together are only 12 KB of fp32. At 8 KB and above, almost every trace shows only compulsory misses, so the default sizes stay at or below 4 KB. With the default 8-way associativity, 512 B is the smallest valid size. To model realistic cache sizes, generate larger matrices with `TRACE_ARGS="--sizes 64 128"`. 64 or 128 is practical. 512 exceeds the generator's 1 GB trace limit and would take hours to generate in Python.
 
 ## All commands
 
@@ -54,24 +53,36 @@ Why such small caches? The notebook's default matrices are 32×32, so all three 
 |---|---|
 | `make setup` | Create `.venv` and install Python dependencies (one time) |
 | `make pipeline` | Full end-to-end run: traces → simulator → `output/results.csv` |
-| `make traces` | Run only the notebook (Stage 1); executed copy saved to `output/` |
+| `make traces` | Run only `trace_gen.py` (Stage 1) |
+| `make notebook` | Execute the notebook end to end; executed copy saved to `output/` |
 | `make` | Build the simulator to `build/cache_sim` |
 | `make test` | Build and run the C++ unit tests |
 | `make clean` | Delete `build/` |
 
 ## Working with the pieces individually
 
-### Notebook (Stage 1)
+### Trace generator (Stage 1)
+
+```sh
+.venv/bin/python trace_gen.py                  # writes output/traces/
+.venv/bin/python trace_gen.py --sizes 32 64 --out-dir some/dir
+```
+
+The set of traces it writes is defined in `trace_configs()` in `trace_gen.py`.
+
+### Notebook
+
+The notebook imports the trace-generation code from `trace_gen.py`, so change that code there and use the notebook for exploring and validating it (it reloads `trace_gen.py` automatically).
 
 To run it interactively, open `Systems_project_Section_1.ipynb` in VS Code or JupyterLab and select `.venv` as the kernel. Run all cells from the top, since later cells depend on earlier ones. A full run takes a few seconds. The notebook doesn't install packages itself; that's what `make setup` is for.
 
-Before committing changes to the notebook, clear its outputs (in VS Code: "Clear All Outputs"; or `.venv/bin/python -m nbconvert --clear-output --inplace Systems_project_Section_1.ipynb`). Saved outputs include local file paths and make diffs noisy. To see a run's outputs, look at `output/Systems_project_Section_1.executed.ipynb`, which the pipeline writes.
+Before committing changes to the notebook, clear its outputs (in VS Code: "Clear All Outputs"; or `.venv/bin/python -m nbconvert --clear-output --inplace Systems_project_Section_1.ipynb`). Saved outputs include local file paths and make diffs noisy. To see a run's outputs, run `make notebook` and open `output/Systems_project_Section_1.executed.ipynb`.
 
 It writes two sets of traces:
 
 | Directory | Contents |
 |---|---|
-| `output/traces/` | The final exported trace set used by the pipeline, named `gemm_<size>_<order>_<layout>_<precision>.bin` and `gemm_<size>_tiled_tile<T>.bin` |
+| `output/traces/` | The final exported trace set (the same files `trace_gen.py` writes), named `gemm_<size>_<order>_<layout>_<precision>.bin` and `gemm_<size>_tiled_tile<T>.bin` |
 | `traces/` | Intermediate traces from the notebook's experiment sections, plus small test/validation files |
 
 Everything in `output/`, `traces/` and `build/` is generated and git-ignored.
@@ -99,4 +110,4 @@ Each record is 16 bytes, little-endian, matching the C++ `TraceEntry` struct in 
 | `size` | u16 | Access size in bytes |
 | `tensor_tag` | u32 | 1 = A, 2 = B, 3 = C |
 
-In Python `struct` terms this is `"<QBBHI"`. If you change it, update both the notebook (`RECORD_FORMAT`) and `TraceEntry`.
+In Python `struct` terms this is `"<QBBHI"`. If you change it, update both `RECORD_FORMAT` in `trace_gen.py` and `TraceEntry`.

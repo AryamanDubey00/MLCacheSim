@@ -1,4 +1,4 @@
-# Generated memory traces (re-create by running the notebook)
+# Generated memory traces (re-create with `make traces`)
 traces/
 output/
 *.bin

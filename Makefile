@@ -5,7 +5,7 @@ BUILD    := build
 SIM  := $(BUILD)/cache_sim
 TEST := $(BUILD)/test_cache
 
-.PHONY: all setup test traces pipeline clean
+.PHONY: all setup test traces notebook pipeline clean
 
 all: $(SIM)
 
@@ -26,9 +26,15 @@ setup:
 test: $(TEST)
 	./$(TEST)
 
-# Stage 1: run the notebook to (re)generate output/traces/*.bin
+# Stage 1: run trace_gen.py to (re)generate output/traces/*.bin
 traces:
 	./scripts/run_pipeline.sh --traces-only
+
+# Execute the exploration notebook end to end; the executed copy goes to output/
+notebook:
+	.venv/bin/python -m nbconvert --to notebook --execute \
+		--output-dir output --output Systems_project_Section_1.executed.ipynb \
+		Systems_project_Section_1.ipynb
 
 # Full pipeline: traces -> simulator -> output/results.csv
 pipeline:

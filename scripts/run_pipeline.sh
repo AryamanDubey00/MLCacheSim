@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end pipeline:
-#   1. Stage 1: run the notebook to generate traces in output/traces/
+#   1. Stage 1: run trace_gen.py to generate traces in output/traces/
 #   2. Build and unit-test the Stage 2 cache simulator
 #   3. Run every trace through the simulator for each cache size
 #   4. Collect all results into output/results.csv
@@ -8,32 +8,33 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: scripts/run_pipeline.sh [--skip-notebook | --traces-only] [--help]
+Usage: scripts/run_pipeline.sh [--skip-traces | --traces-only] [--help]
 
-  --skip-notebook   Reuse existing traces in output/traces/ (skip step 1)
-  --traces-only     Only run the notebook to regenerate traces (step 1)
+  --skip-traces     Reuse existing traces in output/traces/ (skip step 1)
+  --traces-only     Only regenerate traces (step 1)
   --help            Show this message
 
 Environment:
   CACHE_SIZES  Space-separated cache sizes in bytes (default: "512 1024 2048 4096")
   SIM_ARGS     Extra simulator options, e.g. "--assoc 4 --policy fifo --flush"
+  TRACE_ARGS   Extra trace_gen.py options, e.g. "--sizes 32 64"
 
-The notebook always runs with .venv/bin/python (create it with 'make setup').
+trace_gen.py always runs with .venv/bin/python (create it with 'make setup').
 EOF
 }
 
-run_notebook=1
+run_traces=1
 run_sim=1
 for arg in "$@"; do
     case "$arg" in
-        --skip-notebook) run_notebook=0 ;;
+        --skip-traces)   run_traces=0 ;;
         --traces-only)   run_sim=0 ;;
         -h|--help)       usage; exit 0 ;;
         *) echo "Error: unknown option '$arg'" >&2; usage >&2; exit 2 ;;
     esac
 done
-if (( !run_notebook && !run_sim )); then
-    echo "Error: --skip-notebook and --traces-only together leave nothing to do." >&2
+if (( !run_traces && !run_sim )); then
+    echo "Error: --skip-traces and --traces-only together leave nothing to do." >&2
     exit 2
 fi
 
@@ -44,32 +45,27 @@ RESULTS="output/results.csv"
 VENV_PYTHON=".venv/bin/python"
 CACHE_SIZES="${CACHE_SIZES:-512 1024 2048 4096}"
 SIM_ARGS="${SIM_ARGS:-}"
+TRACE_ARGS="${TRACE_ARGS:-}"
 
-if (( run_notebook )); then
-    echo "==> Stage 1: generating traces (running notebook)"
+if (( run_traces )); then
+    echo "==> Stage 1: generating traces"
     if [[ ! -x "$VENV_PYTHON" ]]; then
         echo "Error: $VENV_PYTHON not found. Run 'make setup' first (see README)." >&2
         exit 1
     fi
     # Clear old traces so stale files from a previous configuration aren't simulated.
     rm -f "$TRACE_DIR"/*.bin
-    # The executed copy (with outputs) goes to output/ so the tracked notebook stays clean.
-    # Only the kernel's harmless "running over TCP without encryption" warning is hidden;
-    # a notebook error still fails the pipeline (pipefail keeps nbconvert's exit status).
-    # Call nbconvert as a module so it can't resolve to another environment's jupyter on PATH.
-    "$VENV_PYTHON" -m nbconvert --to notebook --execute \
-        --output-dir output --output Systems_project_Section_1.executed.ipynb \
-        Systems_project_Section_1.ipynb 2>&1 \
-        | { grep -v "running over TCP without encryption" || true; }
+    # shellcheck disable=SC2086
+    "$VENV_PYTHON" trace_gen.py --out-dir "$TRACE_DIR" $TRACE_ARGS
 fi
 
 shopt -s nullglob
 traces=("$TRACE_DIR"/*.bin)
 if (( ${#traces[@]} == 0 )); then
-    if (( run_notebook )); then
-        echo "Error: the notebook ran but wrote no traces to $TRACE_DIR." >&2
+    if (( run_traces )); then
+        echo "Error: trace_gen.py ran but wrote no traces to $TRACE_DIR." >&2
     else
-        echo "Error: no traces found in $TRACE_DIR. Run without --skip-notebook." >&2
+        echo "Error: no traces found in $TRACE_DIR. Run without --skip-traces." >&2
     fi
     exit 1
 fi
