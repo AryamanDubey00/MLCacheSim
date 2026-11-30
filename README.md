@@ -3,13 +3,13 @@
 Memory behavior of ML kernels: how GEMM loop order, data layout, precision and tiling affect cache behavior.
 
 - **Stage 1** (`trace_gen.py`): generates binary memory-access traces for GEMM variants into `output/traces/`. `Systems_project_Section_1.ipynb` is the exploration notebook behind it; it imports `trace_gen.py` and adds correctness checks, visualizations and experiments.
-- **Stage 2** (`src/`): C++ cache simulator that reads a trace and reports hits, misses, a 3C miss breakdown (compulsory / conflict / capacity) and DRAM traffic.
+- **Stage 2** (`src/`): C++ cache simulator that reads a trace and reports cache behavior, DRAM traffic, cycle estimates, and optional tensor partitioning and stride-prefetch metrics.
 
 ## Prerequisites
 
-macOS or Linux, with:
-
-- **A C++17 compiler and `make`.** On macOS, run `xcode-select --install`. On Debian/Ubuntu, run `sudo apt install build-essential`.
+- **CMake 3.20+ and a C++17 compiler** for building the simulator and running C++ tests. CMake fetches GoogleTest from GitHub during the first configure/build, so that step needs network access.
+- **GNU make and Bash** for the convenience commands and full pipeline. On macOS, run `xcode-select --install`; on Debian/Ubuntu/WSL, install `build-essential` and CMake (for example, `sudo apt install build-essential cmake`).
+- **Windows:** use an MSYS2 UCRT64 terminal with CMake, GCC, GNU make, Bash, and Python 3.11+ installed; if `make` is unavailable, use `mingw32-make`.
 - **Python 3.11 or newer**, or [uv](https://docs.astral.sh/uv/) (recommended). uv downloads Python 3.11 for you. On macOS, the built-in `python3` is usually 3.9, which is too old.
 
 ## Setup (one time)
@@ -20,13 +20,35 @@ cd CS532_final
 make setup
 ```
 
-`make setup` creates a `.venv/` virtual environment and installs `requirements.txt`. It uses uv if installed; otherwise it looks for Python 3.11+ on your PATH. To choose an interpreter explicitly, run `PYTHON=python3.12 make setup`.
+`make setup` creates a `.venv/` virtual environment and installs `requirements.txt`. It uses uv if installed; otherwise it looks for Python 3.11+ on your PATH (or the Windows `py -3` launcher). To choose an interpreter explicitly, run `PYTHON=python3.12 make setup`.
+
+The C++ build and tests can also be run directly with CMake. On Linux, macOS, and WSL:
+
+```sh
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+On Windows, run from an MSYS2 MinGW terminal and specify its generator:
+
+```sh
+cmake -S . -B build -G "MinGW Makefiles"
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+If a build directory was previously configured with a different generator (for example, `NMake Makefiles`), configure a new build directory; CMake cannot change generators in an existing build tree.
+
+The Makefile pipeline also supports Windows when run from an MSYS2 MinGW terminal (such as UCRT64). It uses a separate `build/msys2-<environment>/` directory and handles the Windows `.venv/Scripts/python.exe` and simulator executable layouts. Linux, macOS, and WSL use CMake's default generator unless `CMAKE_GENERATOR` is set explicitly.
 
 ## Run the full pipeline
 
 ```sh
 make pipeline
 ```
+
+In MSYS2 UCRT64, use `mingw32-make pipeline` if `make` is not installed (`mingw32-make setup` for the one-time setup).
 
 This takes well under a minute and:
 
@@ -55,9 +77,9 @@ Why such small caches? The default matrices are 32×32, so all three together ar
 | `make pipeline` | Full end-to-end run: traces → simulator → `output/results.csv` |
 | `make traces` | Run only `trace_gen.py` (Stage 1) |
 | `make notebook` | Execute the notebook end to end; executed copy saved to `output/` |
-| `make` | Build the simulator to `build/cache_sim` |
+| `make` | Build the simulator (to `build/msys2-<environment>/` in MSYS2) |
 | `make test` | Build and run the C++ unit tests |
-| `make clean` | Delete `build/` |
+| `make clean` | Delete the active Makefile build directory |
 
 ## Working with the pieces individually
 
@@ -96,16 +118,28 @@ build/cache_sim --trace output/traces/gemm_32_ijk_row_major_fp32.bin --size 2048
 build/cache_sim --help
 ```
 
-Options: `--size`, `--line`, `--assoc` (cache geometry, in bytes and ways), `--policy lru|fifo|random`, `--flush` (count dirty lines written back at the end), `--json` / `--csv` / `--no-header` (output format), and `--dump N` (print the first N decoded records, useful for checking a trace).
+Options: `--size`, `--line`, `--assoc` (cache geometry, in bytes and ways), `--hit-latency`, `--miss-penalty`, `--dram-bandwidth` (bytes/cycle), `--split-buffers`, `--weight-ways`, `--bypass-output`, `--prefetch`, `--prefetch-distance`, `--policy lru|fifo|random`, `--flush`, `--json` / `--csv` / `--no-header`, and `--dump N`. Numeric options require unsigned decimal values; negative values and trailing non-numeric characters are rejected. `--no-header` only affects CSV output; it is ignored for text and JSON output.
+
+Cache geometry requires a power-of-two line size, positive associativity, a capacity divisible by `line_size * associativity`, and a power-of-two set count. Cache capacity and associativity themselves do not need to be powers of two.
+
+The cycle model charges each cache-line lookup its hit latency (default 1 cycle). A demand miss adds the configured miss penalty (default 100 cycles) and serialized DRAM transfer time, calculated as `ceil(transferred bytes / bandwidth)` (default 16 bytes/cycle); dirty writebacks and end-of-run flushes also consume bandwidth. A `flush()` call charges the miss latency once if it writes any dirty lines, in addition to the transfer service time for each line. `total_cycles` includes lookup and demand-stall cycles; `memory_stall_cycles` includes demand miss penalty, queue wait, transfer service, and waits for not-ready prefetched lines, but excludes hit lookup latency and overlapped prefetch work. Demand requests are single-issue. A stride prefetch is issued at the lookup that detects it and reserves work on the same serialized DRAM queue. The triggering demand miss reserves its transfer before the prefetch, so the prefetch queues behind that miss; later demand traffic queues behind already-reserved prefetch traffic. Prefetch work overlaps the triggering miss latency rather than adding an immediate stall. A later demand that reaches the prefetched line before it is ready waits for the remaining readiness time. Outstanding prefetches are not drained after the final demand/flush.
+
+`--split-buffers` partitions miss allocations between activation tag 1 and weight tag 2; by default each receives half the ways. `--weight-ways N` selects the weight partition size and enables splitting. Activation and weight lookups and prefetch duplicate checks are restricted to their assigned ways, so the same physical address may occupy a line in each partition and a cross-partition access misses independently. Other tags, including tag 0 and output tag 3 when not bypassed, use all ways and can access or evict lines from either partition; use `--bypass-output` to keep streaming output from doing so. Bypassed output accesses count as misses but are excluded from the 3C breakdown and transfer only the requested bytes. Consequently, `read_misses + write_misses - bypass_misses` equals the sum of 3C categories. The 3C classifier uses a unified fully-associative LRU shadow cache with the same total line capacity (`cache_size / line_size`), regardless of whether the simulated cache uses LRU, FIFO, Random, or tensor-way partitioning. Thus, partition-induced misses can be classified as conflict misses. CSV/JSON output includes the active settings, `flush_at_end`, and bypass counters.
+
+`total_requests`, `request_hits`, and `request_misses` count original memory requests. `line_accesses`, `read_hits`, `write_hits`, `read_misses`, and `write_misses` count the cache-line lookups into which each request is split; a single request can contribute multiple line accesses.
+
+`--prefetch` enables a stride prefetcher keyed by core and tensor tag. It begins prefetching after observing two consecutive equal nonzero strides; `--prefetch-distance N` changes the lookahead in cache lines and also enables it. Prefetches are ready after their queued DRAM transfer plus the miss penalty. A **useful prefetch** is an issued prefetch whose line is later accessed by demand; it is counted once, even if the line was not ready in time. **Accuracy** is useful prefetches / issued prefetches, so unused or evicted-before-use prefetches lower accuracy. **Coverage** is useful prefetches / (non-bypass demand misses + useful prefetches), where non-bypass demand misses are `read_misses + write_misses - bypass_misses`. **Timeliness** is the mean signed cycle lead at demand use across useful prefetches: demand cycles after readiness are positive (early), and cycles waited for readiness are negative (late). JSON/CSV also report late-use count and accumulated lateness. Pending lines may be evicted before becoming ready; their eventual fills are discarded, but their DRAM traffic remains counted. 3C categories describe observed demand misses under the run's prefetch setting, not a prefetch-independent baseline.
+
+This is a trace-driven cache and memory-system model, not a cycle-accurate CPU simulator. It does not model out-of-order execution, multiple outstanding demand misses, branch prediction, cache coherence, or detailed DRAM bank and row-buffer behavior. Its timing results should therefore be interpreted as estimates under the configured serialized-demand and bandwidth assumptions, not as full-processor execution time.
 
 ### Trace format
 
-Each record is 16 bytes, little-endian, matching the C++ `TraceEntry` struct in `src/cache.h`:
+Each record is 16 bytes in little-endian byte order, matching the C++ `TraceEntry` struct in `src/cache.h`; the simulator explicitly decodes those bytes, so host endianness does not change their interpretation. Trace files must have a byte length divisible by 16; truncated records and opcodes other than `0`, `1`, `R`, `r`, `W`, or `w` are rejected. Access sizes must be nonzero, and each address range must remain within the 64-bit address space.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `address` | u64 | Byte address |
-| `op` | u8 | 0 = read, 1 = write |
+| `op` | u8 | 0, `R`, or `r` = read; 1, `W`, or `w` = write |
 | `core_id` | u8 | Core identifier (always 0 for now) |
 | `size` | u16 | Access size in bytes |
 | `tensor_tag` | u32 | 1 = A, 2 = B, 3 = C |

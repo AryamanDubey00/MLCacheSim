@@ -1,44 +1,51 @@
-CXX      ?= c++
-CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
-BUILD    := build
+.DEFAULT_GOAL := all
 
-SIM  := $(BUILD)/cache_sim
-TEST := $(BUILD)/test_cache
+CMAKE ?= cmake
+
+ifneq ($(filter UCRT64 MINGW64 MINGW32 CLANG64 CLANGARM64,$(MSYSTEM)),)
+SHELL := bash
+.SHELLFLAGS := -c
+BUILD ?= build/msys2-$(MSYSTEM)
+CMAKE_GENERATOR ?= MinGW Makefiles
+VENV_PYTHON := .venv/Scripts/python.exe
+else
+BUILD ?= build
+VENV_PYTHON := .venv/bin/python
+endif
+
+CMAKE_CACHE := $(BUILD)/CMakeCache.txt
+export BUILD MAKE
 
 .PHONY: all setup test traces notebook pipeline clean
 
-all: $(SIM)
+all: $(CMAKE_CACHE)
+	$(CMAKE) --build "$(BUILD)" --target cache_sim
 
-$(SIM): src/cache.cpp src/cache.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ src/cache.cpp
-
-$(TEST): tests/test_cache.cpp src/cache.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ tests/test_cache.cpp
-
-$(BUILD):
-	mkdir -p $@
+$(CMAKE_CACHE): CMakeLists.txt src/cache.cpp src/cache.h tests/test_cache.cpp
+	$(CMAKE) -S . -B "$(BUILD)" $(if $(CMAKE_GENERATOR),-G "$(CMAKE_GENERATOR)") -DBUILD_TESTING=ON
 
 # One-time: create .venv (Python 3.11+) and install requirements.txt
 setup:
-	./scripts/setup.sh
+	bash ./scripts/setup.sh
 
 # Run the C++ unit tests
-test: $(TEST)
-	./$(TEST)
+test: $(CMAKE_CACHE)
+	$(CMAKE) --build "$(BUILD)" --target test_cache
+	ctest --test-dir "$(BUILD)" --output-on-failure
 
 # Stage 1: run trace_gen.py to (re)generate output/traces/*.bin
 traces:
-	./scripts/run_pipeline.sh --traces-only
+	bash ./scripts/run_pipeline.sh --traces-only
 
 # Execute the exploration notebook end to end; the executed copy goes to output/
 notebook:
-	.venv/bin/python -m nbconvert --to notebook --execute \
+	"$(VENV_PYTHON)" -m nbconvert --to notebook --execute \
 		--output-dir output --output Systems_project_Section_1.executed.ipynb \
 		Systems_project_Section_1.ipynb
 
 # Full pipeline: traces -> simulator -> output/results.csv
 pipeline:
-	./scripts/run_pipeline.sh
+	bash ./scripts/run_pipeline.sh
 
 clean:
-	rm -rf $(BUILD)
+	$(CMAKE) -E rm -rf "$(BUILD)"
