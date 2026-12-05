@@ -1,4 +1,4 @@
-# CS532_final
+# MLCacheSim: Cache Simulator for ML Kernels
 
 Memory behavior of ML kernels: how GEMM loop order, data layout, precision and tiling affect cache behavior.
 
