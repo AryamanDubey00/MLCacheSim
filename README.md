@@ -1,8 +1,8 @@
 # MLCacheSim: Cache Simulator for ML Kernels
 
-Memory behavior of ML kernels: how GEMM loop order, data layout, precision and tiling affect cache behavior.
+Memory behavior of ML kernels: how GEMM loop order, data layout, precision and tiling, plus convolution channel counts and activation layout, affect cache behavior.
 
-- **Stage 1** (`trace_gen.py`): generates binary memory-access traces for GEMM variants into `output/traces/`. `Systems_project_Section_1.ipynb` is the exploration notebook behind it; it imports `trace_gen.py` and adds correctness checks, visualizations and experiments.
+- **Stage 1** (`trace_gen.py`, `conv_kernel.py`): generates binary memory-access traces for GEMM variants and single- and multi-channel valid 2D convolution into `output/traces/`. `Systems_project_Section_1.ipynb` is the exploration notebook behind it; it imports the Python kernel and trace-generation modules and adds correctness checks, visualizations and experiments.
 - **Stage 2** (`src/`): C++ cache simulator that reads a trace and reports cache behavior, DRAM traffic, cycle estimates, and optional tensor partitioning and stride-prefetch metrics.
 - **Stage 3** (`report.py`): turns the simulator results into tables and charts in a timestamped report directory, compared against the previous run.
 
@@ -64,16 +64,21 @@ Options (the environment variables also work with `make pipeline`):
 ```sh
 ./scripts/run_pipeline.sh --skip-traces                        # reuse existing traces
 TRACE_ARGS="--sizes 32 64" ./scripts/run_pipeline.sh          # matrix sizes to generate
-CACHE_SIZES="1024 4096" ./scripts/run_pipeline.sh              # cache sizes in bytes
+GEMM_CACHE_SIZES="512 1024 2048 4096" ./scripts/run_pipeline.sh
+CONV_CACHE_SIZES="4096 8192 16384 32768 65536" ./scripts/run_pipeline.sh
+CACHE_SIZES="1024 4096" ./scripts/run_pipeline.sh              # override both sweeps
+make pipeline PIPELINE_ARGS="--preset full"                    # full 32/64/128 GEMM sweep
 ./scripts/run_pipeline.sh --help                             # all options
 SIM_ARGS="--assoc 4 --policy fifo --flush" ./scripts/run_pipeline.sh
 REPORT_LABEL=assoc4 SIM_ARGS="--assoc 4" make pipeline        # tag the report directory
 ./scripts/run_pipeline.sh --no-report                        # skip step 5
 ```
 
+`TRACE_DIR`, `RESULTS_FILE`, and `REPORTS_DIR` can redirect generated traces, simulator CSV, and report files independently—for example, to keep a full-preset run outside the repository.
+
 To try a change, run `make pipeline`, change one setting or some code, and run it again. The second report's summary starts with what changed: settings and git commit, then hit-rate and DRAM-traffic deltas for every trace × cache size.
 
-Why such small caches? The default matrices are 32×32, so all three together are only 12 KB of fp32. At 8 KB and above, almost every trace shows only compulsory misses, so the default sizes stay at or below 4 KB. With the default 8-way associativity, 512 B is the smallest valid size. To model realistic cache sizes, generate larger matrices with `TRACE_ARGS="--sizes 64 128"`. 64 or 128 is practical. 512 exceeds the generator's 1 GB trace limit and would take hours to generate in Python.
+The default `light` preset runs 32×32 GEMM and convolution. The `full` preset runs GEMM at 32×32, 64×64 and 128×128 while keeping convolution at 32×32. GEMM cache sweeps scale with matrix size: 512 B–4 KB for N=32, 512 B–64 KB for N=64, and 512 B–256 KB for N=128. These ranges span the FP32 A/B/C footprints (12, 48 and 192 KiB respectively); convolution uses 512 B–64 KB for its 20–37 KB tensor footprints. The complete N=128 GEMM variant set produces roughly 835 MiB of traces, so use `light` for quick iterations. `GEMM_CACHE_SIZES` overrides the matrix-scaled GEMM ranges; `CONV_CACHE_SIZES` overrides the convolution sweep. The legacy `CACHE_SIZES` setting overrides both. With the default 8-way associativity and 64 B lines, 512 B is the smallest valid size.
 
 ## Run the parameter sweep
 
@@ -135,18 +140,21 @@ Known limitation: the simulator's stride prefetcher resets on repeated accesses 
 
 ## Working with the pieces individually
 
-### Trace generator (Stage 1)
+### Trace generators (Stage 1)
 
 ```sh
-.venv/bin/python trace_gen.py                  # writes output/traces/
+.venv/bin/python trace_gen.py                              # GEMM and convolution traces in output/traces/
 .venv/bin/python trace_gen.py --sizes 32 64 --out-dir some/dir
+.venv/bin/python trace_gen.py --sizes 32 64 128 --conv-sizes 32
+.venv/bin/python conv_kernel.py --sizes 32 64               # convolution traces only
+.venv/bin/python conv_kernel.py --sizes 32 --kernel-size 5 --precision fp16
 ```
 
-The set of traces it writes is defined in `trace_configs()` in `trace_gen.py`.
+GEMM trace configurations live in `trace_configs()` in `trace_gen.py`; that combined exporter also writes the legacy single-channel 1×1, 3×3 and 5×5 convolution traces and, when convolution size 32 is selected, curated multi-channel comparisons: Cin=4/8 with Cout=1 in NCHW, plus Cin=4/Cout=4 in NCHW and NHWC. `conv_kernel.py` contains the numeric kernel and reusable trace-generation functions; its standalone CLI writes the selected single-channel filter configuration. The multi-channel traces model valid CNN-style cross-correlation (no padding, stride 1, and no filter flip), with OIHW weights and one FP32 output write per output element. NCHW and NHWC use the same logical traversal, so the layout comparison changes physical addresses, not loop order. Input/weight trace precision does not change the FP32 reference arithmetic. All convolution traces use the existing binary format and tensor tags and can be passed directly to the Stage 2 simulator. The default GEMM cache ranges scale from 512 B–4 KB (N=32), 512 B–64 KB (N=64), to 512 B–256 KB (N=128); convolution sweeps 512 B–64 KB.
 
 ### Notebook
 
-The notebook imports the trace-generation code from `trace_gen.py`, so change that code there and use the notebook for exploring and validating it (it reloads `trace_gen.py` automatically).
+The notebook imports the trace-generation code from `trace_gen.py` and the convolution kernel from `conv_kernel.py`, so change those files and use the notebook for exploring and validating them.
 
 To run it interactively, open `Systems_project_Section_1.ipynb` in VS Code or JupyterLab and select `.venv` as the kernel. Run all cells from the top, since later cells depend on earlier ones. A full run takes a few seconds. The notebook doesn't install packages itself; that's what `make setup` is for.
 
@@ -156,7 +164,7 @@ It writes two sets of traces:
 
 | Directory | Contents |
 |---|---|
-| `output/traces/` | The final exported trace set (the same files `trace_gen.py` writes), named `gemm_<size>_<order>_<layout>_<precision>.bin` and `gemm_<size>_tiled_tile<T>.bin` |
+| `output/traces/` | The final exported trace set (the same files `trace_gen.py` writes), including GEMM traces, legacy `conv_<size>_valid_<height>x<width>_<precision>.bin` traces, and multi-channel `conv_h<H>_w<W>_cin<Cin>_cout<Cout>_k<Kh>x<Kw>_<layout>_<precision>.bin` traces |
 | `traces/` | Intermediate traces from the notebook's experiment sections, plus small test/validation files |
 
 Everything in `output/`, `traces/` and `build/` is generated and git-ignored.
@@ -167,6 +175,8 @@ The simulator reads one trace file per run, given with `--trace`; there's no fix
 
 ```sh
 build/cache_sim --trace output/traces/gemm_32_ijk_row_major_fp32.bin --size 2048
+build/cache_sim --trace output/traces/conv_32_valid_3x3_fp32.bin --size 2048
+build/cache_sim --trace output/traces/conv_h32_w32_cin4_cout4_k3x3_nhwc_fp32.bin --size 2048
 build/cache_sim --help
 ```
 
@@ -199,15 +209,15 @@ Each report directory contains:
 
 | File | Contents |
 |---|---|
-| `summary.md` | Run settings, changes since the previous report, best and worst traces per cache size, per-experiment tables (loop order, layout, precision, tiling), and a detail table for the largest cache. With `--bypass-output` or `--prefetch`, also bypassed bytes and prefetch accuracy, coverage and timeliness |
+| `summary.md` | Run settings (including explicit prefetch, tensor-partition, bypass, and flush status), changes since the previous report, selected metrics tables, and charts. Prefetch detail appears when enabled |
 | `charts/*.png` | Hit rate, DRAM traffic and cycles per access vs cache size per experiment, hit-rate heatmap, 3C miss breakdown, roofline, prefetcher efficiency (only with `--prefetch`), and hit-rate change vs the previous report |
-| `metrics.csv` | Every result row plus derived metrics (hit rates, miss shares, DRAM traffic vs the compulsory-only minimum, FLOPs per DRAM byte, cycles per access, share of cycles stalled on memory, attained FLOPs per cycle) |
+| `metrics.csv` | Every simulator CSV field plus parsed workload dimensions and derived metrics (hit rates, miss shares, DRAM traffic vs the compulsory-only minimum, FLOPs per DRAM byte, cycles per access, share of cycles stalled on memory, modeled FLOPs per cycle). The simulator's `trace` column is represented as `trace_name` |
 | `comparison.csv` | Per trace × cache size deltas vs the previous report |
 | `results.csv`, `run_info.json` | The raw simulator output and run settings (git commit, cache geometry, pipeline options), used by later comparisons |
 
 Cycle figures come from the simulator's `total_cycles` and `memory_stall_cycles`, which already include hit latency, miss penalty, DRAM bandwidth, write-backs and late prefetches. To change the timing model, pass the simulator's timing options through `SIM_ARGS`.
 
-The roofline plots attained FLOPs per cycle (2N³ / `total_cycles`) against FLOPs per DRAM byte, under the ceiling `min(peak, DRAM bandwidth × intensity)`. The simulator models no compute, so the peak is an assumption set with `--peak-flops` (default 16 FLOPs/cycle). Because every cache-line access costs at least the hit latency and GEMM makes about one line access per FLOP, points stay near or below 1 FLOP/cycle even with a perfect cache.
+The roofline-style plots show derived FLOPs per modeled cycle (2N³ / `total_cycles`) against derived FLOPs per DRAM byte, under the ceiling `min(peak, DRAM bandwidth × intensity)`. The simulator models no compute, so the peak is an assumption set with `--peak-flops` (default 16 FLOPs/cycle); these are cache-model comparisons, not measured compute throughput. Precision variants change modeled input/weight storage widths and trace addresses; the generator does not simulate FP16/INT8/INT4 arithmetic. Reported FLOPs count the workload's operations independent of storage precision.
 
 One results file must hold one simulator configuration: `report.py` stops if a trace and cache size appear more than once. To compare configurations (for example prefetch off vs on), run the pipeline once per configuration; the second report's summary lists the changed settings, including the tensor and prefetch options.
 

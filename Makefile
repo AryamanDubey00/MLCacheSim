@@ -45,7 +45,7 @@ notebook:
 
 # Full pipeline: traces -> simulator -> output/results.csv
 pipeline:
-	bash ./scripts/run_pipeline.sh
+	bash ./scripts/run_pipeline.sh $(PIPELINE_ARGS)
 
 # Report on the existing output/results.csv (timestamped dir in output/reports/)
 report:

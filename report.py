@@ -46,16 +46,62 @@ TRACE_RE = re.compile(
     r"(?:_(?P<tlayout>row_major|col_major|blocked)_(?P<tprecision>\w+?))?"
     r"|(?P<order>[ijk]{3})_(?P<layout>row_major|col_major|blocked)_(?P<precision>\w+?))\.bin$"
 )
+CONV_TRACE_RE = re.compile(
+    r"conv_(?P<n>\d+)_valid_(?P<kh>\d+)x(?P<kw>\d+)_(?P<precision>\w+)\.bin$"
+)
+MULTICHANNEL_CONV_TRACE_RE = re.compile(
+    r"conv_h(?P<h>\d+)_w(?P<w>\d+)_cin(?P<cin>\d+)_cout(?P<cout>\d+)_"
+    r"k(?P<kh>\d+)x(?P<kw>\d+)_(?P<layout>nchw|nhwc)_(?P<precision>\w+)\.bin$"
+)
 BASELINE = {"order": "ijk", "layout": "row_major", "precision": "fp32", "tile": 0}
 
 
 def parse_trace(path):
     """Return the experiment dimensions encoded in a trace filename."""
     name = Path(path).name
+    multichannel_conv = MULTICHANNEL_CONV_TRACE_RE.search(name)
+    if multichannel_conv:
+        height, width = int(multichannel_conv["h"]), int(multichannel_conv["w"])
+        return {
+            "trace_name": name,
+            "matrix_size": height,
+            "input_height": height,
+            "input_width": width,
+            "input_channels": int(multichannel_conv["cin"]),
+            "output_channels": int(multichannel_conv["cout"]),
+            "order": "convolution",
+            "layout": multichannel_conv["layout"],
+            "precision": multichannel_conv["precision"],
+            "tile": 0,
+            "workload": "convolution",
+            "kernel_height": int(multichannel_conv["kh"]),
+            "kernel_width": int(multichannel_conv["kw"]),
+        }
+    conv = CONV_TRACE_RE.search(name)
+    if conv:
+        size = int(conv["n"])
+        return {
+            "trace_name": name,
+            "matrix_size": size,
+            "input_height": size,
+            "input_width": size,
+            "input_channels": 1,
+            "output_channels": 1,
+            "order": "convolution",
+            "layout": "nchw",
+            "precision": conv["precision"],
+            "tile": 0,
+            "workload": "convolution",
+            "kernel_height": int(conv["kh"]),
+            "kernel_width": int(conv["kw"]),
+        }
     m = TRACE_RE.search(name)
     if not m:
         return {"trace_name": name, "matrix_size": None, "order": None,
-                "layout": None, "precision": None, "tile": None}
+                "layout": None, "precision": None, "tile": None,
+                "workload": None, "kernel_height": None, "kernel_width": None,
+                "input_height": None, "input_width": None,
+                "input_channels": None, "output_channels": None}
     if m["tile"]:
         dims = {**BASELINE, "order": "tiled", "tile": int(m["tile"])}
         if m["tlayout"]:  # tiled layout/precision combination, e.g. tiled_tile16_col_major_fp32
@@ -63,11 +109,33 @@ def parse_trace(path):
     else:
         dims = {"order": m["order"], "layout": m["layout"],
                 "precision": m["precision"], "tile": 0}
-    return {"trace_name": name, "matrix_size": int(m["n"]), **dims}
+    return {
+        "trace_name": name,
+        "matrix_size": int(m["n"]),
+        "input_height": int(m["n"]),
+        "input_width": int(m["n"]),
+        "input_channels": 0,
+        "output_channels": 0,
+        **dims,
+        "workload": "gemm",
+        "kernel_height": 0,
+        "kernel_width": 0,
+    }
 
 
 def short_name(row):
     """Compact label for tables and chart axes, e.g. 'ijk row_major fp32' or 'tiled T=16'."""
+    if row["workload"] == "convolution":
+        if row["input_channels"] == 1 and row["output_channels"] == 1:
+            return (
+                f"conv valid {int(row['kernel_height'])}x{int(row['kernel_width'])} "
+                f"{row['precision']}"
+            )
+        return (
+            f"conv Cin={int(row['input_channels'])} Cout={int(row['output_channels'])} "
+            f"{int(row['kernel_height'])}x{int(row['kernel_width'])} "
+            f"{row['layout']} {row['precision']}"
+        )
     if pd.isna(row["order"]):
         return row["trace_name"]
     if row["order"] == "tiled":
@@ -141,7 +209,17 @@ def add_metrics(df):
     df["min_dram_bytes"] = df["compulsory_misses"] * df["line_size"]
     df["traffic_vs_min"] = df["dram_bytes_read"] / df["min_dram_bytes"].where(df["min_dram_bytes"] > 0)
     n = df["matrix_size"].astype("float")
-    df["flops"] = 2 * n ** 3
+    gemm_flops = 2 * n ** 3
+    conv_flops = (
+        2
+        * (df["input_height"] - df["kernel_height"] + 1).clip(lower=0)
+        * (df["input_width"] - df["kernel_width"] + 1).clip(lower=0)
+        * df["input_channels"]
+        * df["output_channels"]
+        * df["kernel_height"]
+        * df["kernel_width"]
+    )
+    df["flops"] = gemm_flops.where(df["workload"] != "convolution", conv_flops)
     df["flops_per_dram_byte"] = df["flops"] / df["dram_bytes"].where(df["dram_bytes"] > 0)
     # Cycles come from the simulator, which already charges hit latency, miss penalty,
     # DRAM bandwidth, write-backs and late prefetches.
@@ -236,6 +314,52 @@ def chart_groups_vs_cache(df, n, metric, ylabel, title, path, scale=1.0, logy=Fa
     plt.close(fig)
 
 
+def chart_convolution_vs_cache(df, height, width, path):
+    """Convolution-only cache results; each line is one channels/layout trace."""
+    sub = df[
+        (df["workload"] == "convolution")
+        & (df["input_height"] == height)
+        & (df["input_width"] == width)
+    ]
+    if sub.empty:
+        return False
+
+    sizes = sorted(sub["cache_size"].unique())
+    metrics = [
+        ("hit_rate", "Hit rate (%)", 100, False),
+        ("dram_bytes", "DRAM traffic (KB)", 1 / 1024, True),
+        ("cycles_per_access", "Cycles per line access", 1, False),
+    ]
+    fig, axes = plt.subplots(1, len(metrics), figsize=(16, 5))
+    for ax, (metric, ylabel, scale, logy) in zip(axes, metrics):
+        for i, (label, rows) in enumerate(sub.groupby("label", sort=False)):
+            rows = rows.sort_values("cache_size")
+            ax.plot(
+                rows["cache_size"],
+                rows[metric] * scale,
+                marker=MARKERS[i % len(MARKERS)],
+                color=COLORS[i % len(COLORS)],
+                linewidth=2,
+                label=label,
+            )
+        _cache_axis(ax, sizes)
+        if logy:
+            ax.set_yscale("log")
+        ax.set_ylabel(ylabel)
+    axes[0].legend(loc="best", fontsize=8)
+    fig.suptitle(
+        f"Convolution cache results — {height}×{width} input",
+        x=0.01,
+        ha="left",
+        fontsize=13,
+        fontweight="bold",
+    )
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+    return True
+
+
 PREFETCH_ROWS = [("prefetch_accuracy", "Accuracy (%)", 100),
                  ("prefetch_coverage", "Coverage (%)", 100),
                  ("prefetch_timeliness_cycles", "Timeliness (cycles,\n+ early / − late)", 1)]
@@ -264,8 +388,11 @@ def chart_prefetch(df, n, path):
 
 
 def chart_roofline(df, n, peak, path):
-    """Roofline: attained FLOPs/cycle vs FLOPs per DRAM byte, one panel per experiment group.
-    Each variant is a line through its cache sizes; bigger markers are bigger caches."""
+    """Plot derived FLOPs per modeled cycle against FLOPs per DRAM byte.
+
+    The simulator models memory timing, not arithmetic execution, so this is a
+    roofline-style cache-model proxy rather than measured compute throughput.
+    """
     sub_n = df[df["matrix_size"] == n].dropna(subset=["flops_per_dram_byte", "attained_flops_per_cycle"])
     sizes = sorted(sub_n["cache_size"].unique())
     msize = {s: 4 + 3 * i for i, s in enumerate(sizes)}
@@ -306,10 +433,10 @@ def chart_roofline(df, n, peak, path):
     ax.set_xlim(x_lo, x_hi)
     ax.set_ylim(y_lo, peak * 3)
     for ax in axes[1, :]:
-        ax.set_xlabel("Operational intensity (FLOPs / DRAM byte)")
+        ax.set_xlabel("Derived operational intensity (FLOPs / DRAM byte)")
     for ax in axes[:, 0]:
-        ax.set_ylabel("Attained FLOPs / cycle")
-    fig.suptitle(f"Roofline — {n}×{n} GEMM (marker size = cache size, "
+        ax.set_ylabel("Derived FLOPs / modeled cycle")
+    fig.suptitle(f"Roofline-style cache model — {n}×{n} GEMM (marker size = cache size, "
                  f"{fmt_bytes(sizes[0])} → {fmt_bytes(sizes[-1])})",
                  x=0.01, ha="left", fontsize=13, fontweight="bold")
     fig.tight_layout()
@@ -393,6 +520,17 @@ def chart_comparison(cmp, path):
 def label_order(df):
     """Trace labels in experiment order: baseline, loop orders, layouts, precisions, tiles."""
     def key(r):
+        if r["workload"] == "convolution":
+            return (
+                5,
+                int(r["kernel_height"]),
+                int(r["kernel_width"]),
+                int(r["input_channels"]),
+                int(r["output_channels"]),
+                str(r["layout"]),
+            )
+        if pd.isna(r["order"]):
+            return (6, str(r["trace_name"]))
         if r["order"] == "tiled":
             return (4, r["tile"])
         if r["layout"] != "row_major":
@@ -525,15 +663,36 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
     L += [f"- Results: `{info['results_source']}` ({len(df)} rows, {cfg['traces']} traces)",
           f"- Cache: {', '.join(fmt_bytes(s) for s in cfg['cache_sizes'])}; "
           f"{cfg['line_size']} B lines, {cfg['associativity']}-way, {cfg['policy']}"
-          f"{', flush at end' if cfg['flush'] else ''}",
+          f"; flush at end: {'yes' if cfg['flush'] else 'no'}",
           f"- Matrix sizes: {', '.join(str(n) for n in cfg['matrix_sizes'])}",
           f"- Git: {info['git']['commit']}{' (uncommitted changes)' if info['git']['dirty'] else ''}"]
     L.append(f"- Timing (from the simulator): {cfg['hit_latency_cycles']}-cycle hit, "
              f"{cfg['miss_penalty_cycles']}-cycle miss penalty, "
              f"{cfg['dram_bandwidth_bytes_per_cycle']} B/cycle DRAM bandwidth")
     L.append(f"- Tensor options: {tensor_options(cfg)}")
+    L.append(
+        f"- Tensor partitioning: {'enabled' if cfg['split_tensor_buffers'] else 'disabled'}"
+        f" (weight ways: {cfg['weight_ways']}); output bypass: "
+        f"{'enabled' if cfg['bypass_output'] else 'disabled'}"
+    )
+    L.append(
+        f"- Stride prefetcher: {'enabled' if cfg['stride_prefetch_enabled'] else 'disabled'}"
+        f" (distance: {cfg['prefetch_distance']} lines)"
+    )
     L.append(f"- Roofline compute peak (assumed; the simulator models no compute): "
              f"{cfg['peak_flops_per_cycle']:g} FLOPs/cycle")
+    L.append(
+        "- All simulator CSV fields are retained in `metrics.csv`; `results.csv` is the "
+        "unaltered simulator output. Summary tables and charts show selected metrics."
+    )
+    L.append(
+        "- Precision variants change modeled input/weight storage widths and trace addresses; "
+        "they do not simulate FP16/INT8/INT4 arithmetic. FLOPs are derived from workload dimensions."
+    )
+    L.append(
+        "- Roofline-style plots divide derived FLOPs by modeled memory-system cycles. They are "
+        "not measured compute throughput because the simulator models no arithmetic execution."
+    )
     for k, v in info.get("meta", {}).items():
         L.append(f"- {k}: `{v}`")
     L.append("")
@@ -582,7 +741,9 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
     prefetch = bool(df["stride_prefetch_enabled"].astype(bool).any())
     bypass = bool(df["bypass_output"].astype(bool).any())
     for n in cfg["matrix_sizes"]:
-        sub = df[df["matrix_size"] == n]
+        sub = df[(df["matrix_size"] == n) & (df["workload"] == "gemm")]
+        if sub.empty:
+            continue
         L += [f"## {n}×{n} GEMM", ""]
         # Headline: best/worst per cache size
         L += ["**Best and worst hit rate per cache size**", "",
@@ -613,7 +774,7 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
                       md_table(pivot(g, "prefetch_accuracy", 100, "variant")), "",
                       "Prefetch coverage (%, misses avoided by useful prefetches):", "",
                       md_table(pivot(g, "prefetch_coverage", 100, "variant")), ""]
-        big = max(cfg["cache_sizes"])
+        big = int(sub["cache_size"].max())
         s = sub[sub["cache_size"] == big].set_index("label").reindex(label_order(sub))
         t = pd.DataFrame({
             "hit %": s["hit_rate"] * 100,
@@ -645,11 +806,40 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
               + (" Prefetch timeliness is the mean lead at first demand use: positive = early, "
                  "negative = the demand waited." if prefetch else ""), "", md_table(t, "{:.2f}"), ""]
 
+    conv = df[df["workload"] == "convolution"]
+    for (height, width), sub in conv.groupby(["input_height", "input_width"], sort=True):
+        L += [f"## Convolution — {int(height)}×{int(width)} input", "",
+              "Each row is a convolution trace variant; labels identify channel counts, filter, "
+              "activation layout, and precision.", "",
+              "**Hit rate (%) by cache size**", "",
+              md_table(pivot(sub, "hit_rate", 100)), "",
+              "**DRAM traffic (KB, read + written)**", "",
+              md_table(pivot(sub, "dram_bytes", 1 / 1024)), "",
+              "**Cycles per line access**", "",
+              md_table(pivot(sub, "cycles_per_access"), "{:.2f}"), ""]
+        big = int(sub["cache_size"].max())
+        detail = sub[sub["cache_size"] == big].set_index("label").reindex(label_order(sub))
+        metrics = pd.DataFrame({
+            "hit %": detail["hit_rate"] * 100,
+            "compulsory misses": detail["compulsory_misses"],
+            "conflict misses": detail["conflict_misses"],
+            "capacity misses": detail["capacity_misses"],
+            "DRAM bytes": detail["dram_bytes"],
+            "FLOPs": detail["flops"],
+            "FLOPs / DRAM byte": detail["flops_per_dram_byte"],
+            "cycles / access": detail["cycles_per_access"],
+        })
+        metrics.index.name = "convolution trace"
+        L += [f"### Convolution detail at {fmt_bytes(big)}", "",
+              "FLOPs count two operations per multiply-accumulate. Cache and cycle values are "
+              "simulator results for the serialized trace, not GPU execution measurements.", "",
+              md_table(metrics, "{:.2f}"), ""]
+
     L += ["## Charts", "",
-          "The roofline's compute peak is an assumption (`--peak-flops`): the simulator models no "
-          "compute. Attained FLOPs/cycle counts every cycle the simulator charges, including a "
-          f"{cfg['hit_latency_cycles']}-cycle lookup per cache-line access, and GEMM makes roughly one "
-          "line access per FLOP, so even a perfect cache stays near 1 FLOP/cycle, well under the peak.",
+          "Roofline-style cache-model plots use an assumed compute ceiling (`--peak-flops`) and "
+          "derived FLOPs divided by simulator cycles, including cache lookup and memory-stall costs. "
+          "They are useful for comparing modeled memory behavior, not as measured hardware throughput. "
+          "The plots use GEMM FLOPs; convolution results are reported separately.",
           ""]
     for c in charts:
         L += [f"![{c.stem}](charts/{c.name})", ""]
@@ -747,32 +937,50 @@ def main(argv=None):
 
     # Charts
     known = df[df["matrix_size"].notna()]
+    known_gemm = known[known["workload"] == "gemm"]
+    known_conv = known[known["workload"] == "convolution"]
     charts = []
     for n in info["config"]["matrix_sizes"]:
-        specs = [
-            (f"hit_rate_by_group_N{n}.png", lambda p: chart_groups_vs_cache(
-                known, n, "hit_rate", "Hit rate (%)", "Hit rate vs cache size", p, scale=100)),
-            (f"dram_traffic_by_group_N{n}.png", lambda p: chart_groups_vs_cache(
-                known, n, "dram_bytes", "DRAM traffic (KB, log)", "DRAM traffic vs cache size", p,
-                scale=1 / 1024, logy=True)),
-            (f"cycles_per_access_by_group_N{n}.png", lambda p: chart_groups_vs_cache(
-                known, n, "cycles_per_access", "Cycles per line access", "Cycles per access vs cache size", p)),
-            (f"hit_rate_heatmap_N{n}.png", lambda p: chart_heatmap(known, n, p)),
-            (f"miss_breakdown_N{n}.png", lambda p: chart_miss_breakdown(known, n, p)),
-            (f"roofline_N{n}.png", lambda p: chart_roofline(known, n, args.peak_flops, p)),
-        ]
-        if known["stride_prefetch_enabled"].astype(bool).any():
-            specs.append((f"prefetch_N{n}.png", lambda p: chart_prefetch(known, n, p)))
+        gemm_n = known_gemm[known_gemm["matrix_size"] == n]
+        specs = []
+        if not gemm_n.empty:
+            specs = [
+                (f"hit_rate_by_group_N{n}.png", lambda p: chart_groups_vs_cache(
+                    known_gemm, n, "hit_rate", "Hit rate (%)", "Hit rate vs cache size", p, scale=100)),
+                (f"dram_traffic_by_group_N{n}.png", lambda p: chart_groups_vs_cache(
+                    known_gemm, n, "dram_bytes", "DRAM traffic (KB, log)", "DRAM traffic vs cache size", p,
+                    scale=1 / 1024, logy=True)),
+                (f"cycles_per_access_by_group_N{n}.png", lambda p: chart_groups_vs_cache(
+                    known_gemm, n, "cycles_per_access", "Cycles per line access", "Cycles per access vs cache size", p)),
+                (f"hit_rate_heatmap_N{n}.png", lambda p: chart_heatmap(known_gemm, n, p)),
+                (f"miss_breakdown_N{n}.png", lambda p: chart_miss_breakdown(known_gemm, n, p)),
+                (f"roofline_N{n}.png", lambda p: chart_roofline(known_gemm, n, args.peak_flops, p)),
+            ]
+            if gemm_n["stride_prefetch_enabled"].astype(bool).any():
+                specs.append((f"prefetch_N{n}.png", lambda p: chart_prefetch(known_gemm, n, p)))
         for fname, draw in specs:
             draw(out / "charts" / fname)
             charts.append(out / "charts" / fname)
+    for (height, width), _ in known_conv.groupby(
+        ["input_height", "input_width"], sort=True
+    ):
+        path = out / "charts" / f"convolution_cache_H{int(height)}_W{int(width)}.png"
+        if chart_convolution_vs_cache(known_conv, height, width, path):
+            charts.append(path)
     if cmp is not None and cmp["hit_rate_delta"].notna().any():
         p = out / "charts" / "hit_rate_change_vs_previous.png"
         chart_comparison(cmp, p)
         charts.insert(0, p)
 
     # Files
-    df.drop(columns=["trace"]).to_csv(out / "metrics.csv", index=False)
+    metrics = df.drop(columns=["trace"])
+    missing_simulator_fields = set(raw.columns) - set(metrics.columns) - {"trace"}
+    if missing_simulator_fields:
+        raise RuntimeError(
+            "Stage 3 would drop simulator fields: "
+            + ", ".join(sorted(missing_simulator_fields))
+        )
+    metrics.to_csv(out / "metrics.csv", index=False)
     shutil.copy(results, out / "results.csv")
     (out / "run_info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     summary = build_summary(known, info, cmp, prev_dir, prev_info, charts)
@@ -781,9 +989,18 @@ def main(argv=None):
     # Console summary: headline hit-rate table and comparison, so a rerun shows what moved.
     print(f"Report written to {out}/ (summary.md, metrics.csv, {len(charts)} charts)")
     for n in info["config"]["matrix_sizes"]:
-        sub = known[known["matrix_size"] == n]
+        sub = known_gemm[known_gemm["matrix_size"] == n]
+        if not sub.empty:
+            t = pivot(sub, "hit_rate", 100).reindex(label_order(sub))
+            print(f"\nHit rate (%) — {n}×{n} GEMM\n{t.round(1).to_string()}")
+    for (height, width), sub in known_conv.groupby(
+        ["input_height", "input_width"], sort=True
+    ):
         t = pivot(sub, "hit_rate", 100).reindex(label_order(sub))
-        print(f"\nHit rate (%) — {n}×{n} GEMM\n{t.round(1).to_string()}")
+        print(
+            f"\nHit rate (%) — {int(height)}×{int(width)} convolution\n"
+            f"{t.round(1).to_string()}"
+        )
     if cmp is not None:
         both = cmp[cmp["status"] == "both"]
         print(f"\nCompared with {prev_dir.name}:")
